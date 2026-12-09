@@ -1,0 +1,1297 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Splat Provenance Viewer — Observed vs. Generated</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    * { box-sizing: border-box; }
+    canvas { touch-action: none; }
+    input[type="range"] { cursor: pointer; }
+  </style>
+</head>
+<body class="bg-zinc-950 text-zinc-100 antialiased m-0 p-0 min-h-screen flex flex-col">
+  <!-- Top Header & Controls -->
+  <header class="border-b border-zinc-800 bg-zinc-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-3 min-w-0">
+      <div class="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
+        <svg class="w-4 h-4 text-cyan-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
+        </svg>
+      </div>
+      <div class="min-w-0">
+        <h1 class="text-sm font-semibold truncate">Splat Provenance Viewer</h1>
+        <p class="text-xs text-zinc-400 truncate">Observed (reconstructed) vs. Generated (extrapolated / occluded) 3D Gaussians</p>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <select id="sceneSelect" class="text-xs bg-zinc-950 text-zinc-100 border border-zinc-800 rounded-md px-2.5 py-1.5 outline-none">
+        <option value="courtyard">Demo: Single-View Courtyard</option>
+        <option value="street">Demo: Sparse 3-View Plaza</option>
+        <option value="turntable">Demo: Partial Turntable Bust</option>
+      </select>
+
+      <button id="addCamBtn" class="text-xs px-2.5 py-1.5 rounded-md bg-cyan-500 text-zinc-950 font-medium hover:bg-cyan-400 transition cursor-pointer">
+        + Add Observed View Here
+      </button>
+
+      <label class="text-xs px-2.5 py-1.5 rounded-md bg-zinc-800 text-zinc-100 border border-zinc-700 hover:bg-zinc-700 transition cursor-pointer">
+        Load .ply / .json
+        <input id="fileInput" type="file" accept=".ply,.json" multiple class="hidden" />
+      </label>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="flex-1 grid grid-cols-1 lg:grid-cols-[1fr_320px] min-h-0">
+    <!-- 3D Viewport -->
+    <section class="relative flex flex-col min-h-[420px] lg:min-h-[600px] border-b lg:border-b-0 lg:border-r border-zinc-800 overflow-hidden">
+      <div id="viewportWrap" class="relative flex-1 w-full h-full min-h-[400px]">
+        <canvas id="glCanvas" class="absolute inset-0 w-full h-full block"></canvas>
+        <canvas id="overlayCanvas" class="absolute inset-0 w-full h-full block pointer-events-none"></canvas>
+
+        <!-- Split-Wipe Handle -->
+        <div id="wipeHandle" class="hidden absolute top-0 bottom-0 w-0.5 bg-zinc-100/80 pointer-events-none z-10">
+          <div class="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 px-1.5 py-1 rounded bg-zinc-900 border border-zinc-700 text-xs font-mono shadow">
+            RGB | Mask
+          </div>
+        </div>
+
+        <!-- Top-left Live Stats Badge -->
+        <div class="absolute top-3 left-3 flex flex-wrap items-center gap-2 pointer-events-none">
+          <div class="bg-zinc-900/90 backdrop-blur border border-zinc-800 rounded-lg px-3 py-2 text-xs shadow-sm space-y-1">
+            <div class="flex items-center gap-3 font-mono tabular-nums">
+              <span class="flex items-center gap-1.5">
+                <span class="w-2.5 h-2.5 rounded-full inline-block" style="background:#10b981"></span>
+                Observed: <strong id="obsPct">0%</strong>
+              </span>
+              <span class="flex items-center gap-1.5">
+                <span class="w-2.5 h-2.5 rounded-full inline-block" style="background:#f43f5e"></span>
+                Generated: <strong id="genPct">0%</strong>
+              </span>
+            </div>
+            <div class="w-full h-1.5 rounded-full overflow-hidden flex bg-zinc-800">
+              <div id="obsBarMulti" style="width:0%; background:#10b981"></div>
+              <div id="obsBarSingle" style="width:0%; background:#06b6d4"></div>
+              <div id="genBar" style="width:100%; background:#f43f5e"></div>
+            </div>
+            <div id="splatCountLabel" class="text-xs text-zinc-400 font-mono">0 splats</div>
+          </div>
+        </div>
+
+        <!-- Bottom-left Controls Hint -->
+        <div class="absolute bottom-3 left-3 bg-zinc-900/85 backdrop-blur border border-zinc-800 rounded-md px-2.5 py-1.5 text-xs text-zinc-400 pointer-events-none">
+          Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · Drop <code>.ply</code> + <code>transforms.json</code>
+        </div>
+
+        <!-- Drop Zone Overlay -->
+        <div id="dropOverlay" class="hidden absolute inset-3 rounded-xl border-2 border-dashed border-cyan-500 bg-zinc-950/85 backdrop-blur flex items-center justify-center z-20 pointer-events-none">
+          <div class="text-center space-y-1">
+            <p class="text-sm font-semibold">Drop 3DGS .ply or transforms.json</p>
+            <p class="text-xs text-zinc-400">Supports standard binary little-endian Gaussian Splat .ply files</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Inspector Sidebar -->
+    <aside class="bg-zinc-900 p-4 space-y-5 overflow-y-auto">
+      <!-- Visualization Mode -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Visualization Mode</h2>
+        </div>
+        <div class="grid grid-cols-2 gap-1.5" id="modeButtons">
+          <button data-mode="tint" class="mode-btn text-xs px-2.5 py-2 rounded-md border text-left font-medium cursor-pointer">Provenance Tint</button>
+          <button data-mode="mask" class="mode-btn text-xs px-2.5 py-2 rounded-md border text-left font-medium cursor-pointer">Pure Mask</button>
+          <button data-mode="wipe" class="mode-btn text-xs px-2.5 py-2 rounded-md border text-left font-medium cursor-pointer">Split Wipe</button>
+          <button data-mode="rgb" class="mode-btn text-xs px-2.5 py-2 rounded-md border text-left font-medium cursor-pointer">Original RGB</button>
+        </div>
+
+        <div id="wipeSliderWrap" class="hidden pt-1 space-y-1">
+          <div class="flex justify-between text-xs text-zinc-400">
+            <span>Split Position</span>
+            <span id="wipeVal" class="font-mono">50%</span>
+          </div>
+          <input id="wipeSlider" type="range" min="5" max="95" value="50" class="w-full accent-cyan-400" />
+        </div>
+
+        <div class="pt-1 space-y-1">
+          <div class="flex justify-between text-xs text-zinc-400">
+            <span>Overlay Strength</span>
+            <span id="tintVal" class="font-mono">78%</span>
+          </div>
+          <input id="tintSlider" type="range" min="15" max="100" value="78" class="w-full accent-cyan-400" />
+        </div>
+      </div>
+
+      <!-- Visibility & Occlusion Model -->
+      <div class="space-y-2.5 pt-3 border-t border-zinc-800">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Visibility Rules</h2>
+
+        <label class="flex items-start gap-2.5 text-xs cursor-pointer">
+          <input id="occlusionToggle" type="checkbox" checked class="mt-0.5 accent-cyan-400" />
+          <span>
+            <strong class="block text-zinc-100">Z-Buffer Occlusion Check</strong>
+            <span class="text-zinc-400">Splats hidden behind closer surfaces stay marked Generated even inside a camera frustum.</span>
+          </span>
+        </label>
+
+        <label class="flex items-start gap-2.5 text-xs cursor-pointer">
+          <input id="frustumToggle" type="checkbox" checked class="mt-0.5 accent-cyan-400" />
+          <span>
+            <strong class="block text-zinc-100">Show Camera Frustums</strong>
+            <span class="text-zinc-400">Draw input camera pyramids &amp; view directions in 3D.</span>
+          </span>
+        </label>
+
+        <label class="flex items-start gap-2.5 text-xs cursor-pointer">
+          <input id="isolateGenToggle" type="checkbox" class="mt-0.5 accent-cyan-400" />
+          <span>
+            <strong class="block text-zinc-100">Dim Observed Splats</strong>
+            <span class="text-zinc-400">Fade observed geometry to highlight only generated regions.</span>
+          </span>
+        </label>
+
+        <div class="space-y-1 pt-1">
+          <div class="flex justify-between text-xs text-zinc-400">
+            <span>Occlusion Bias</span>
+            <span id="biasVal" class="font-mono">0.22m</span>
+          </div>
+          <input id="biasSlider" type="range" min="2" max="80" value="22" class="w-full accent-cyan-400" />
+        </div>
+      </div>
+
+      <!-- Color Legend -->
+      <div class="space-y-2 pt-3 border-t border-zinc-800">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Provenance Legend</h2>
+        <div class="space-y-1.5 text-xs">
+          <div class="flex items-center justify-between">
+            <span class="flex items-center gap-2">
+              <span class="w-3 h-3 rounded-sm inline-block" style="background:#10b981"></span>
+              Multi-View Observed (2+ cams)
+            </span>
+            <span id="countMulti" class="font-mono text-zinc-400">0</span>
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="flex items-center gap-2">
+              <span class="w-3 h-3 rounded-sm inline-block" style="background:#06b6d4"></span>
+              Single-View Observed (1 cam)
+            </span>
+            <span id="countSingle" class="font-mono text-zinc-400">0</span>
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="flex items-center gap-2">
+              <span class="w-3 h-3 rounded-sm inline-block" style="background:#f43f5e"></span>
+              Generated (0 cams / Occluded)
+            </span>
+            <span id="countGen" class="font-mono text-zinc-400">0</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Observed Input Cameras -->
+      <div class="space-y-2 pt-3 border-t border-zinc-800">
+        <div class="flex items-center justify-between">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Observed Input Cameras</h2>
+          <button id="resetCamsBtn" class="text-xs text-cyan-400 hover:underline cursor-pointer">Reset</button>
+        </div>
+        <div id="cameraList" class="space-y-1.5"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const v3 = {
+      sub: (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]],
+      add: (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]],
+      scale: (a, s) => [a[0]*s, a[1]*s, a[2]*s],
+      dot: (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2],
+      cross: (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]],
+      len: (a) => Math.hypot(a[0], a[1], a[2]),
+      norm: (a) => {
+        const l = Math.hypot(a[0], a[1], a[2]) || 1;
+        return [a[0]/l, a[1]/l, a[2]/l];
+      }
+    };
+
+    function lookAtView(eye, target, up = [0, 1, 0]) {
+      const f = v3.norm(v3.sub(target, eye));
+      const s = v3.norm(v3.cross(f, up));
+      const u = v3.cross(s, f);
+      return {
+        eye: [...eye],
+        target: [...target],
+        r0: s,
+        r1: u,
+        r2: [-f[0], -f[1], -f[2]],
+        t: [-v3.dot(s, eye), -v3.dot(u, eye), v3.dot(f, eye)]
+      };
+    }
+
+    function transformPoint(cam, x, y, z) {
+      return [
+        cam.r0[0]*x + cam.r0[1]*y + cam.r0[2]*z + cam.t[0],
+        cam.r1[0]*x + cam.r1[1]*y + cam.r1[2]*z + cam.t[1],
+        cam.r2[0]*x + cam.r2[1]*y + cam.r2[2]*z + cam.t[2]
+      ];
+    }
+
+    function quatToMat3(qw, qx, qy, qz) {
+      const n = Math.hypot(qw, qx, qy, qz) || 1;
+      const w = qw/n, x = qx/n, y = qy/n, z = qz/n;
+      return [
+        1 - 2*(y*y + z*z), 2*(x*y - z*w),     2*(x*z + y*w),
+        2*(x*y + z*w),     1 - 2*(x*x + z*z), 2*(y*z - x*w),
+        2*(x*z - y*w),     2*(y*z + x*w),     1 - 2*(x*x + y*y)
+      ];
+    }
+
+    function computeCov3D(sx, sy, sz, qw, qx, qy, qz) {
+      const R = quatToMat3(qw, qx, qy, qz);
+      const m00 = R[0]*sx, m01 = R[1]*sy, m02 = R[2]*sz;
+      const m10 = R[3]*sx, m11 = R[4]*sy, m12 = R[5]*sz;
+      const m20 = R[6]*sx, m21 = R[7]*sy, m22 = R[8]*sz;
+      return [
+        m00*m00 + m01*m01 + m02*m02,
+        m00*m10 + m01*m11 + m02*m12,
+        m00*m20 + m01*m21 + m02*m22,
+        m10*m10 + m11*m11 + m12*m12,
+        m10*m20 + m11*m21 + m12*m22,
+        m20*m20 + m21*m21 + m22*m22
+      ];
+    }
+
+    function seededRng(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+    }
+
+    function createSplatBuilder() {
+      const pos = [], col = [], opa = [], cov = [], scaleMax = [];
+      function add(x, y, z, sx, sy, sz, r, g, b, a = 0.92, qw = 1, qx = 0, qy = 0, qz = 0) {
+        pos.push(x, y, z);
+        col.push(r, g, b);
+        opa.push(a);
+        const c = computeCov3D(sx, sy, sz, qw, qx, qy, qz);
+        cov.push(c[0], c[1], c[2], c[3], c[4], c[5]);
+        scaleMax.push(Math.max(sx, sy, sz));
+      }
+      function addBox(cx, cy, cz, wx, wy, wz, step, baseCol, rng, jitter = 0.03) {
+        const nx = Math.max(2, Math.round(wx / step));
+        const ny = Math.max(2, Math.round(wy / step));
+        const nz = Math.max(2, Math.round(wz / step));
+        const s = step * 0.72;
+        for (let ix = 0; ix < nx; ix++) {
+          for (let iy = 0; iy < ny; iy++) {
+            for (let iz = 0; iz < nz; iz++) {
+              if (ix > 0 && ix < nx-1 && iy > 0 && iy < ny-1 && iz > 0 && iz < nz-1) continue;
+              const x = cx - wx/2 + (ix + 0.5) * (wx / nx) + (rng()-0.5)*jitter;
+              const y = cy - wy/2 + (iy + 0.5) * (wy / ny) + (rng()-0.5)*jitter;
+              const z = cz - wz/2 + (iz + 0.5) * (wz / nz) + (rng()-0.5)*jitter;
+              const shade = 0.86 + rng() * 0.24;
+              add(
+                x, y, z, s, s, s,
+                Math.min(1, baseCol[0]*shade),
+                Math.min(1, baseCol[1]*shade),
+                Math.min(1, baseCol[2]*shade),
+                0.93
+              );
+            }
+          }
+        }
+      }
+      function addSphere(cx, cy, cz, rad, count, baseCol, rng, sScale = 0.14) {
+        for (let i = 0; i < count; i++) {
+          const u = rng(), v = rng();
+          const theta = u * Math.PI * 2;
+          const phi = Math.acos(2 * v - 1);
+          const rr = rad * (0.88 + 0.14 * rng());
+          const x = cx + rr * Math.sin(phi) * Math.cos(theta);
+          const y = cy + rr * Math.cos(phi);
+          const z = cz + rr * Math.sin(phi) * Math.sin(theta);
+          const shade = 0.8 + 0.3 * (0.5 + 0.5 * Math.cos(phi));
+          add(
+            x, y, z, sScale, sScale, sScale,
+            Math.min(1, baseCol[0]*shade),
+            Math.min(1, baseCol[1]*shade),
+            Math.min(1, baseCol[2]*shade),
+            0.94
+          );
+        }
+      }
+      function finish() {
+        return {
+          count: opa.length,
+          pos: new Float32Array(pos),
+          col: new Float32Array(col),
+          opa: new Float32Array(opa),
+          cov: new Float32Array(cov),
+          scaleMax: new Float32Array(scaleMax)
+        };
+      }
+      return { add, addBox, addSphere, finish };
+    }
+
+    function buildCourtyardScene() {
+      const rng = seededRng(42);
+      const b = createSplatBuilder();
+      for (let x = -5.5; x <= 5.5; x += 0.28) {
+        for (let z = -5.5; z <= 5.5; z += 0.28) {
+          const checker = ((Math.floor(x*1.2) + Math.floor(z*1.2)) & 1) === 0;
+          const base = checker ? [0.76, 0.72, 0.65] : [0.58, 0.54, 0.49];
+          const j = 0.92 + rng()*0.14;
+          b.add(x + (rng()-0.5)*0.04, -1.2, z + (rng()-0.5)*0.04, 0.20, 0.06, 0.20, base[0]*j, base[1]*j, base[2]*j, 0.96);
+        }
+      }
+      b.addBox(-1.6, 0.1, -0.5, 0.65, 2.6, 0.65, 0.19, [0.84, 0.78, 0.68], rng);
+      b.addBox(1.6, 0.1, -0.5, 0.65, 2.6, 0.65, 0.19, [0.84, 0.78, 0.68], rng);
+      b.addBox(0, 1.55, -0.5, 4.1, 0.55, 0.7, 0.21, [0.82, 0.74, 0.63], rng);
+      b.addBox(0, -0.55, 0.2, 0.9, 1.3, 0.9, 0.16, [0.55, 0.57, 0.60], rng);
+      b.addSphere(0, 0.55, 0.2, 0.52, 420, [0.92, 0.62, 0.26], rng, 0.09);
+      b.addBox(-2.2, -0.5, -2.5, 1.1, 1.4, 1.1, 0.18, [0.35, 0.60, 0.85], rng);
+      b.addSphere(-2.2, 0.6, -2.5, 0.42, 260, [0.95, 0.82, 0.30], rng, 0.09);
+      b.addSphere(2.4, -0.45, -2.8, 0.75, 420, [0.24, 0.62, 0.34], rng, 0.13);
+      b.addBox(0, -0.7, 3.6, 2.2, 0.9, 0.8, 0.18, [0.68, 0.42, 0.28], rng);
+      b.addBox(-4.6, 0.2, 0, 0.4, 2.8, 7.0, 0.28, [0.74, 0.70, 0.64], rng);
+      b.addBox(4.6, 0.2, 0, 0.4, 2.8, 7.0, 0.28, [0.74, 0.70, 0.64], rng);
+
+      const splats = b.finish();
+      const cameras = [
+        { name: 'Input Cam 1 (Front)', enabled: true, fovDeg: 58, aspect: 4/3, view: lookAtView([0.2, 0.35, 4.1], [0, 0.15, -0.4]) },
+        { name: 'Input Cam 2 (Side Alley)', enabled: false, fovDeg: 58, aspect: 4/3, view: lookAtView([-3.5, 0.7, -0.5], [-1.2, 0.0, -2.2]) },
+        { name: 'Input Cam 3 (Rear)', enabled: false, fovDeg: 62, aspect: 4/3, view: lookAtView([0.5, 0.9, -4.4], [0, 0.0, 0.4]) }
+      ];
+      return { splats, cameras, orbit: { target: [0, 0.0, 0], dist: 7.2, yaw: 0.48, pitch: 0.32 } };
+    }
+
+    function buildStreetScene() {
+      const rng = seededRng(108);
+      const b = createSplatBuilder();
+      for (let x = -4.5; x <= 4.5; x += 0.26) {
+        for (let z = -6.5; z <= 6.5; z += 0.26) {
+          const isRoad = Math.abs(x) < 1.8;
+          const base = isRoad ? [0.28, 0.30, 0.34] : [0.68, 0.66, 0.62];
+          const stripe = isRoad && Math.abs(x) < 0.12 && (Math.floor(z * 1.4) % 2 === 0);
+          const col = stripe ? [0.92, 0.78, 0.30] : base;
+          const j = 0.9 + rng()*0.18;
+          b.add(x + (rng()-0.5)*0.03, -1.2, z + (rng()-0.5)*0.03, 0.19, 0.05, 0.19, col[0]*j, col[1]*j, col[2]*j, 0.95);
+        }
+      }
+      b.addBox(-3.2, 0.4, -2.5, 1.8, 3.2, 2.8, 0.25, [0.85, 0.56, 0.44], rng);
+      b.addBox(-3.2, 0.1, 2.2, 1.8, 2.6, 2.6, 0.25, [0.52, 0.66, 0.78], rng);
+      b.addBox(3.2, 0.5, -1.8, 1.8, 3.4, 3.2, 0.25, [0.82, 0.76, 0.58], rng);
+      b.addBox(3.2, 0.0, 2.8, 1.8, 2.4, 2.4, 0.25, [0.64, 0.74, 0.62], rng);
+      b.addSphere(-1.9, 0.3, 0.0, 0.62, 340, [0.22, 0.65, 0.34], rng, 0.12);
+      b.addBox(-1.9, -0.6, 0.0, 0.22, 1.1, 0.22, 0.12, [0.46, 0.32, 0.22], rng);
+      b.addSphere(1.9, 0.35, 0.4, 0.58, 320, [0.26, 0.68, 0.38], rng, 0.12);
+      b.addBox(1.9, -0.6, 0.4, 0.22, 1.1, 0.22, 0.12, [0.46, 0.32, 0.22], rng);
+      b.addBox(0.3, -0.82, 0.5, 0.95, 0.55, 1.9, 0.16, [0.88, 0.26, 0.26], rng);
+      b.addBox(0.3, -0.4, 0.4, 0.85, 0.38, 1.0, 0.15, [0.76, 0.86, 0.94], rng);
+
+      const splats = b.finish();
+      const cameras = [
+        { name: 'Input Cam 1 (South)', enabled: true, fovDeg: 58, aspect: 4/3, view: lookAtView([0.0, 0.1, 5.4], [0, -0.1, -1.0]) },
+        { name: 'Input Cam 2 (Mid-East)', enabled: true, fovDeg: 56, aspect: 4/3, view: lookAtView([1.3, 0.3, 2.2], [-1.5, 0.0, -0.8]) },
+        { name: 'Input Cam 3 (North)', enabled: true, fovDeg: 58, aspect: 4/3, view: lookAtView([-0.4, 0.2, -4.8], [0.2, -0.2, 0.8]) }
+      ];
+      return { splats, cameras, orbit: { target: [0, -0.1, 0], dist: 8.6, yaw: 0.62, pitch: 0.42 } };
+    }
+
+    function buildTurntableScene() {
+      const rng = seededRng(777);
+      const b = createSplatBuilder();
+      b.addBox(0, -1.0, 0, 2.2, 0.6, 2.2, 0.16, [0.40, 0.42, 0.46], rng);
+      b.addBox(0, -0.1, 0, 1.1, 1.2, 0.75, 0.12, [0.76, 0.80, 0.86], rng);
+      b.addBox(0, 0.88, 0, 0.82, 0.76, 0.76, 0.11, [0.85, 0.87, 0.92], rng);
+      b.addBox(0, 0.92, 0.38, 0.62, 0.24, 0.14, 0.08, [0.12, 0.78, 0.94], rng);
+      b.addBox(-0.82, -0.05, 0, 0.38, 1.0, 0.42, 0.12, [0.62, 0.68, 0.76], rng);
+      b.addBox(0.82, -0.05, 0, 0.38, 1.0, 0.42, 0.12, [0.62, 0.68, 0.76], rng);
+      b.addBox(0, 0.0, -0.58, 0.78, 0.88, 0.38, 0.11, [0.90, 0.45, 0.22], rng);
+      b.addSphere(-0.22, -0.45, -0.62, 0.16, 80, [0.98, 0.78, 0.22], rng, 0.07);
+      b.addSphere(0.22, -0.45, -0.62, 0.16, 80, [0.98, 0.78, 0.22], rng, 0.07);
+
+      const splats = b.finish();
+      const cameras = [
+        { name: 'Input Cam 1 (Front-Left)', enabled: true, fovDeg: 50, aspect: 4/3, view: lookAtView([-1.9, 0.55, 2.7], [0, 0.2, 0]) },
+        { name: 'Input Cam 2 (Front-Right)', enabled: true, fovDeg: 50, aspect: 4/3, view: lookAtView([1.9, 0.55, 2.7], [0, 0.2, 0]) },
+        { name: 'Input Cam 3 (Back View)', enabled: false, fovDeg: 52, aspect: 4/3, view: lookAtView([0.0, 0.5, -3.2], [0, 0.1, 0]) }
+      ];
+      return { splats, cameras, orbit: { target: [0, 0.15, 0], dist: 4.8, yaw: 2.35, pitch: 0.28 } };
+    }
+
+    const SH_C0 = 0.28209479177387814;
+    function sigmoid(x) { return 1 / (1 + Math.exp(-x)); }
+
+    function parseGaussianPLY(buffer) {
+      const bytes = new Uint8Array(buffer);
+      let headerEnd = -1;
+      for (let i = 0; i < Math.min(bytes.length, 65536); i++) {
+        if (bytes[i] === 101 && bytes[i+1] === 110 && bytes[i+2] === 100 && bytes[i+3] === 95 &&
+            bytes[i+4] === 104 && bytes[i+5] === 101 && bytes[i+6] === 97 && bytes[i+7] === 100 &&
+            bytes[i+8] === 101 && bytes[i+9] === 114) {
+          let j = i + 10;
+          while (j < bytes.length && bytes[j] !== 10) j++;
+          headerEnd = j + 1;
+          break;
+        }
+      }
+      if (headerEnd < 0) throw new Error('Invalid PLY header');
+      const header = new TextDecoder().decode(bytes.slice(0, headerEnd));
+      const lines = header.split(/\r?\n/);
+      let isBinaryLE = false, vertexCount = 0;
+      const props = [];
+      let inVertex = false;
+      const typeSizes = { float: 4, float32: 4, double: 8, float64: 8, uchar: 1, uint8: 1, char: 1, int8: 1, short: 2, int16: 2, ushort: 2, uint16: 2, int: 4, int32: 4, uint: 4, uint32: 4 };
+      for (const line of lines) {
+        const parts = line.trim().split(/\s+/);
+        if (parts[0] === 'format') isBinaryLE = parts[1] === 'binary_little_endian';
+        else if (parts[0] === 'element') {
+          inVertex = parts[1] === 'vertex';
+          if (inVertex) vertexCount = parseInt(parts[2], 10);
+        } else if (parts[0] === 'property' && inVertex) {
+          props.push({ type: parts[1], name: parts[2], size: typeSizes[parts[1]] || 4 });
+        }
+      }
+      if (!isBinaryLE || !vertexCount) throw new Error('Only binary_little_endian .ply vertex clouds are supported');
+
+      let stride = 0;
+      const offsets = {};
+      for (const p of props) {
+        offsets[p.name] = { offset: stride, type: p.type };
+        stride += p.size;
+      }
+
+      const maxSplats = 150000;
+      const step = vertexCount > maxSplats ? Math.ceil(vertexCount / maxSplats) : 1;
+      const outCount = Math.ceil(vertexCount / step);
+
+      const dv = new DataView(buffer, headerEnd);
+      const readVal = (base, p) => {
+        if (!p) return 0;
+        if (p.type === 'uchar' || p.type === 'uint8') return dv.getUint8(base + p.offset) / 255;
+        if (p.type === 'double' || p.type === 'float64') return dv.getFloat64(base + p.offset, true);
+        return dv.getFloat32(base + p.offset, true);
+      };
+
+      const hasSH = Boolean(offsets.f_dc_0);
+      const hasRGB = Boolean(offsets.red || offsets.r);
+      const hasScale = Boolean(offsets.scale_0);
+      const hasRot = Boolean(offsets.rot_0);
+      const hasOpa = Boolean(offsets.opacity);
+
+      const pos = new Float32Array(outCount * 3);
+      const col = new Float32Array(outCount * 3);
+      const opa = new Float32Array(outCount);
+      const cov = new Float32Array(outCount * 6);
+      const scaleMax = new Float32Array(outCount);
+
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+      let idx = 0;
+      for (let i = 0; i < vertexCount; i += step) {
+        const base = i * stride;
+        const x = readVal(base, offsets.x);
+        const y = -readVal(base, offsets.y);
+        const z = -readVal(base, offsets.z);
+        pos[idx*3] = x; pos[idx*3+1] = y; pos[idx*3+2] = z;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+
+        if (hasSH) {
+          col[idx*3]   = Math.min(1, Math.max(0, 0.5 + SH_C0 * readVal(base, offsets.f_dc_0)));
+          col[idx*3+1] = Math.min(1, Math.max(0, 0.5 + SH_C0 * readVal(base, offsets.f_dc_1)));
+          col[idx*3+2] = Math.min(1, Math.max(0, 0.5 + SH_C0 * readVal(base, offsets.f_dc_2)));
+        } else if (hasRGB) {
+          col[idx*3]   = readVal(base, offsets.red || offsets.r);
+          col[idx*3+1] = readVal(base, offsets.green || offsets.g);
+          col[idx*3+2] = readVal(base, offsets.blue || offsets.b);
+        } else {
+          col[idx*3] = 0.8; col[idx*3+1] = 0.8; col[idx*3+2] = 0.8;
+        }
+
+        opa[idx] = hasOpa ? sigmoid(readVal(base, offsets.opacity)) : 0.9;
+
+        const sx = hasScale ? Math.exp(readVal(base, offsets.scale_0)) : 0.03;
+        const sy = hasScale ? Math.exp(readVal(base, offsets.scale_1)) : 0.03;
+        const sz = hasScale ? Math.exp(readVal(base, offsets.scale_2)) : 0.03;
+        const qw = hasRot ? readVal(base, offsets.rot_0) : 1;
+        const qx = hasRot ? readVal(base, offsets.rot_1) : 0;
+        const qy = hasRot ? -readVal(base, offsets.rot_2) : 0;
+        const qz = hasRot ? -readVal(base, offsets.rot_3) : 0;
+        const c = computeCov3D(sx, sy, sz, qw, qx, qy, qz);
+        cov[idx*6] = c[0]; cov[idx*6+1] = c[1]; cov[idx*6+2] = c[2];
+        cov[idx*6+3] = c[3]; cov[idx*6+4] = c[4]; cov[idx*6+5] = c[5];
+        scaleMax[idx] = Math.max(sx, sy, sz);
+        idx++;
+      }
+
+      const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
+      const diag = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) || 4;
+      return {
+        splats: { count: idx, pos, col, opa, cov, scaleMax },
+        center: [cx, cy, cz],
+        diag
+      };
+    }
+
+    function parseTransformsJSON(jsonText) {
+      const data = JSON.parse(jsonText);
+      const frames = data.frames || [];
+      const flx = data.fl_x || 800;
+      const w = data.w || 800, h = data.h || 600;
+      const fovDeg = (2 * Math.atan(h / (2 * flx)) * 180) / Math.PI;
+      return frames.slice(0, 12).map((fr, idx) => {
+        const m = fr.transform_matrix;
+        const eye = [m[0][3], -m[1][3], -m[2][3]];
+        const forward = [-m[0][2], m[1][2], m[2][2]];
+        const target = v3.add(eye, forward);
+        return {
+          name: `Frame ${idx + 1}`,
+          enabled: idx < 4,
+          fovDeg: Math.min(90, Math.max(30, fovDeg || 55)),
+          aspect: w / h,
+          view: lookAtView(eye, target)
+        };
+      });
+    }
+
+    function computeProvenance(splats, cameras, useOcclusion, bias) {
+      const N = splats.count;
+      const pos = splats.pos;
+      const opa = splats.opa;
+      const sMax = splats.scaleMax;
+
+      const viewCounts = new Uint8Array(N);
+      const zw = 160, zh = 120;
+      const zbuf = new Float32Array(zw * zh);
+      const projU = new Int16Array(N);
+      const projV = new Int16Array(N);
+      const projZ = new Float32Array(N);
+
+      for (const cam of cameras) {
+        if (!cam.enabled) continue;
+        const v = cam.view;
+        const fy = (zh * 0.5) / Math.tan((cam.fovDeg * Math.PI) / 360);
+        const fx = (zw * 0.5) / (Math.tan((cam.fovDeg * Math.PI) / 360) * cam.aspect);
+        const cx = zw * 0.5, cy = zh * 0.5;
+
+        zbuf.fill(1e9);
+
+        for (let i = 0; i < N; i++) {
+          const x = pos[i*3], y = pos[i*3+1], z = pos[i*3+2];
+          const tx = v.r0[0]*x + v.r0[1]*y + v.r0[2]*z + v.t[0];
+          const ty = v.r1[0]*x + v.r1[1]*y + v.r1[2]*z + v.t[1];
+          const tz = v.r2[0]*x + v.r2[1]*y + v.r2[2]*z + v.t[2];
+          const depth = -tz;
+          if (depth <= 0.15) {
+            projU[i] = -1;
+            continue;
+          }
+          const u = Math.round((fx * tx) / depth + cx);
+          const py = Math.round((-fy * ty) / depth + cy);
+          if (u < 0 || u >= zw || py < 0 || py >= zh) {
+            projU[i] = -1;
+            continue;
+          }
+          projU[i] = u;
+          projV[i] = py;
+          projZ[i] = depth;
+
+          if (useOcclusion && opa[i] > 0.25) {
+            const radPx = Math.min(3, Math.max(0, Math.round((fx * sMax[i]) / depth * 0.7)));
+            const u0 = Math.max(0, u - radPx), u1 = Math.min(zw - 1, u + radPx);
+            const v0 = Math.max(0, py - radPx), v1 = Math.min(zh - 1, py + radPx);
+            for (let vv = v0; vv <= v1; vv++) {
+              const row = vv * zw;
+              for (let uu = u0; uu <= u1; uu++) {
+                if (depth < zbuf[row + uu]) zbuf[row + uu] = depth;
+              }
+            }
+          }
+        }
+
+        for (let i = 0; i < N; i++) {
+          const u = projU[i];
+          if (u < 0) continue;
+          if (!useOcclusion || projZ[i] <= zbuf[projV[i] * zw + u] + bias) {
+            if (viewCounts[i] < 255) viewCounts[i]++;
+          }
+        }
+      }
+
+      let multi = 0, single = 0, gen = 0;
+      for (let i = 0; i < N; i++) {
+        if (viewCounts[i] >= 2) multi++;
+        else if (viewCounts[i] === 1) single++;
+        else gen++;
+      }
+      return { viewCounts, multi, single, gen };
+    }
+
+    const glCanvas = document.getElementById('glCanvas');
+    const overlayCanvas = document.getElementById('overlayCanvas');
+    const gl = glCanvas.getContext('webgl2', { antialias: false, alpha: true, premultipliedAlpha: true });
+    const ctx2d = overlayCanvas.getContext('2d');
+
+    const vsSource = `#version 300 es
+      precision highp float;
+      layout(location = 0) in vec2 a_quad;
+      layout(location = 1) in vec3 a_pos;
+      layout(location = 2) in vec3 a_col;
+      layout(location = 3) in float a_opa;
+      layout(location = 4) in vec3 a_covA;
+      layout(location = 5) in vec3 a_covB;
+      layout(location = 6) in float a_prov;
+
+      uniform mat3 u_viewRot;
+      uniform vec3 u_viewTrans;
+      uniform vec2 u_focal;
+      uniform vec2 u_viewport;
+      uniform int u_mode;
+      uniform float u_tint;
+      uniform float u_wipeX;
+      uniform float u_dimObserved;
+
+      out vec2 v_coord;
+      out vec4 v_color;
+
+      void main() {
+        vec3 t = u_viewRot * a_pos + u_viewTrans;
+        float z = -t.z;
+        if (z <= 0.15) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
+
+        mat3 Sigma = mat3(
+          a_covA.x, a_covA.y, a_covA.z,
+          a_covA.y, a_covB.x, a_covB.y,
+          a_covA.z, a_covB.y, a_covB.z
+        );
+        mat3 W = u_viewRot;
+        mat3 V = W * Sigma * transpose(W);
+
+        float invZ = 1.0 / z;
+        float invZ2 = invZ * invZ;
+        vec3 j0 = vec3(u_focal.x * invZ, 0.0, u_focal.x * t.x * invZ2);
+        vec3 j1 = vec3(0.0, u_focal.y * invZ, u_focal.y * t.y * invZ2);
+
+        float a = dot(j0, V * j0) + 0.35;
+        float b = dot(j0, V * j1);
+        float c = dot(j1, V * j1) + 0.35;
+
+        float mid = 0.5 * (a + c);
+        float det = a * c - b * b;
+        float disc = sqrt(max(0.05, mid * mid - det));
+        float lam1 = mid + disc;
+        float lam2 = max(0.05, mid - disc);
+
+        vec2 eig1 = normalize(abs(b) > 1e-5 ? vec2(b, lam1 - a) : (a >= c ? vec2(1.0, 0.0) : vec2(0.0, 1.0)));
+        vec2 eig2 = vec2(-eig1.y, eig1.x);
+
+        float r1 = min(220.0, 3.0 * sqrt(lam1));
+        float r2 = min(220.0, 3.0 * sqrt(lam2));
+
+        vec2 centerPx = vec2(u_focal.x * t.x * invZ, u_focal.y * t.y * invZ);
+        vec2 centerNdc = (centerPx * 2.0) / u_viewport;
+        vec2 offsetPx = a_quad.x * r1 * eig1 + a_quad.y * r2 * eig2;
+        vec2 offsetNdc = (offsetPx * 2.0) / u_viewport;
+
+        gl_Position = vec4(centerNdc + offsetNdc, 0.0, 1.0);
+        v_coord = a_quad * 3.0;
+
+        vec3 provCol = a_prov >= 1.5
+          ? vec3(0.06, 0.73, 0.51)
+          : (a_prov >= 0.5
+            ? vec3(0.02, 0.71, 0.83)
+            : vec3(0.96, 0.25, 0.37)
+          );
+
+        float screenX01 = centerNdc.x * 0.5 + 0.5;
+        int effMode = u_mode;
+        if (u_mode == 2) {
+          effMode = (screenX01 < u_wipeX) ? 3 : 1;
+        }
+
+        vec3 finalCol = a_col;
+        float alpha = a_opa;
+        if (effMode == 1) {
+          finalCol = provCol;
+        } else if (effMode == 0) {
+          finalCol = mix(a_col, provCol, u_tint);
+        }
+
+        if (u_dimObserved > 0.5 && a_prov >= 0.5 && effMode != 3) {
+          alpha *= 0.14;
+        }
+        v_color = vec4(finalCol, alpha);
+      }
+    `;
+
+    const fsSource = `#version 300 es
+      precision highp float;
+      in vec2 v_coord;
+      in vec4 v_color;
+      out vec4 outColor;
+      void main() {
+        float r2 = dot(v_coord, v_coord);
+        if (r2 > 9.0) discard;
+        float g = exp(-0.5 * r2);
+        float a = v_color.a * g;
+        outColor = vec4(v_color.rgb * a, a);
+      }
+    `;
+
+    function compileShader(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(sh));
+      return sh;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSource));
+    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSource));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const uLoc = {
+      viewRot: gl.getUniformLocation(prog, 'u_viewRot'),
+      viewTrans: gl.getUniformLocation(prog, 'u_viewTrans'),
+      focal: gl.getUniformLocation(prog, 'u_focal'),
+      viewport: gl.getUniformLocation(prog, 'u_viewport'),
+      mode: gl.getUniformLocation(prog, 'u_mode'),
+      tint: gl.getUniformLocation(prog, 'u_tint'),
+      wipeX: gl.getUniformLocation(prog, 'u_wipeX'),
+      dimObs: gl.getUniformLocation(prog, 'u_dimObserved')
+    };
+
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+
+    const quadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    const instBuffers = {
+      pos: gl.createBuffer(),
+      col: gl.createBuffer(),
+      opa: gl.createBuffer(),
+      covA: gl.createBuffer(),
+      covB: gl.createBuffer(),
+      prov: gl.createBuffer()
+    };
+
+    function bindInstAttr(loc, buf, size) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribDivisor(loc, 1);
+    }
+    bindInstAttr(1, instBuffers.pos, 3);
+    bindInstAttr(2, instBuffers.col, 3);
+    bindInstAttr(3, instBuffers.opa, 1);
+    bindInstAttr(4, instBuffers.covA, 3);
+    bindInstAttr(5, instBuffers.covB, 3);
+    bindInstAttr(6, instBuffers.prov, 1);
+
+    let state = {
+      splats: null,
+      cameras: [],
+      defaultCameras: [],
+      orbit: { target: [0, 0, 0], dist: 6, yaw: 0.4, pitch: 0.3 },
+      mode: 'tint',
+      tintStrength: 0.78,
+      wipeX: 0.5,
+      useOcclusion: true,
+      showFrustums: true,
+      dimObserved: false,
+      bias: 0.22,
+      provResult: null
+    };
+
+    let gpuData = {
+      count: 0,
+      pos: null, col: null, opa: null, covA: null, covB: null, prov: null,
+      depths: null, order: null, counts: new Uint32Array(65536), keys: null
+    };
+
+    function allocateGpuStaging(N) {
+      gpuData.count = N;
+      gpuData.pos = new Float32Array(N * 3);
+      gpuData.col = new Float32Array(N * 3);
+      gpuData.opa = new Float32Array(N);
+      gpuData.covA = new Float32Array(N * 3);
+      gpuData.covB = new Float32Array(N * 3);
+      gpuData.prov = new Float32Array(N);
+      gpuData.depths = new Float32Array(N);
+      gpuData.order = new Uint32Array(N);
+      gpuData.keys = new Uint16Array(N);
+    }
+
+    function getOrbitView() {
+      const { target, dist, yaw, pitch } = state.orbit;
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const eye = [
+        target[0] + dist * cp * sy,
+        target[1] + dist * sp,
+        target[2] + dist * cp * cy
+      ];
+      return lookAtView(eye, target);
+    }
+
+    function refreshProvenance() {
+      if (!state.splats) return;
+      state.provResult = computeProvenance(state.splats, state.cameras, state.useOcclusion, state.bias);
+      const { multi, single, gen } = state.provResult;
+      const total = state.splats.count || 1;
+      const obsPct = Math.round(((multi + single) / total) * 100);
+      const genPct = 100 - obsPct;
+
+      document.getElementById('obsPct').textContent = obsPct + '%';
+      document.getElementById('genPct').textContent = genPct + '%';
+      document.getElementById('obsBarMulti').style.width = ((multi / total) * 100) + '%';
+      document.getElementById('obsBarSingle').style.width = ((single / total) * 100) + '%';
+      document.getElementById('genBar').style.width = ((gen / total) * 100) + '%';
+      document.getElementById('splatCountLabel').textContent = total.toLocaleString() + ' Gaussians';
+      document.getElementById('countMulti').textContent = multi.toLocaleString();
+      document.getElementById('countSingle').textContent = single.toLocaleString();
+      document.getElementById('countGen').textContent = gen.toLocaleString();
+
+      renderCameraList();
+      requestDraw();
+    }
+
+    function loadDemo(key) {
+      const built = key === 'street' ? buildStreetScene()
+                  : key === 'turntable' ? buildTurntableScene()
+                  : buildCourtyardScene();
+      state.splats = built.splats;
+      state.cameras = built.cameras;
+      state.defaultCameras = built.cameras.map(c => ({ ...c, view: { ...c.view } }));
+      state.orbit = { ...built.orbit };
+      allocateGpuStaging(state.splats.count);
+      refreshProvenance();
+    }
+
+    let drawQueued = false;
+    function requestDraw() {
+      if (!drawQueued) {
+        drawQueued = true;
+        requestAnimationFrame(drawFrame);
+      }
+    }
+
+    function drawFrame() {
+      drawQueued = false;
+      if (!state.splats || !state.provResult) return;
+
+      const wrap = document.getElementById('viewportWrap');
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const W = Math.max(1, Math.floor(wrap.clientWidth * dpr));
+      const H = Math.max(1, Math.floor(wrap.clientHeight * dpr));
+      if (glCanvas.width !== W || glCanvas.height !== H) {
+        glCanvas.width = W; glCanvas.height = H;
+        overlayCanvas.width = W; overlayCanvas.height = H;
+      }
+
+      const cam = getOrbitView();
+      const N = state.splats.count;
+      const pos = state.splats.pos;
+      const col = state.splats.col;
+      const opa = state.splats.opa;
+      const cov = state.splats.cov;
+      const vc = state.provResult.viewCounts;
+
+      let minD = 1e9, maxD = -1e9;
+      let visCount = 0;
+      const depths = gpuData.depths;
+      for (let i = 0; i < N; i++) {
+        const d = -(cam.r2[0]*pos[i*3] + cam.r2[1]*pos[i*3+1] + cam.r2[2]*pos[i*3+2] + cam.t[2]);
+        depths[i] = d;
+        if (d > 0.15) {
+          if (d < minD) minD = d;
+          if (d > maxD) maxD = d;
+          visCount++;
+        }
+      }
+
+      const counts = gpuData.counts;
+      counts.fill(0);
+      const rangeInv = 65535 / Math.max(1e-4, maxD - minD);
+      const keys = gpuData.keys;
+      for (let i = 0; i < N; i++) {
+        const d = depths[i];
+        if (d <= 0.15) {
+          keys[i] = 65535;
+          continue;
+        }
+        const k = 65534 - Math.min(65534, Math.max(0, Math.floor((d - minD) * rangeInv)));
+        keys[i] = k;
+        counts[k]++;
+      }
+
+      let acc = 0;
+      for (let b = 0; b < 65535; b++) {
+        const c = counts[b];
+        counts[b] = acc;
+        acc += c;
+      }
+
+      const order = gpuData.order;
+      for (let i = 0; i < N; i++) {
+        const k = keys[i];
+        if (k < 65535) {
+          order[counts[k]++] = i;
+        }
+      }
+
+      const gPos = gpuData.pos, gCol = gpuData.col, gOpa = gpuData.opa;
+      const gCovA = gpuData.covA, gCovB = gpuData.covB, gProv = gpuData.prov;
+      for (let j = 0; j < visCount; j++) {
+        const i = order[j];
+        const j3 = j * 3, i3 = i * 3, i6 = i * 6;
+        gPos[j3] = pos[i3]; gPos[j3+1] = pos[i3+1]; gPos[j3+2] = pos[i3+2];
+        gCol[j3] = col[i3]; gCol[j3+1] = col[i3+1]; gCol[j3+2] = col[i3+2];
+        gOpa[j] = opa[i];
+        gCovA[j3] = cov[i6]; gCovA[j3+1] = cov[i6+1]; gCovA[j3+2] = cov[i6+2];
+        gCovB[j3] = cov[i6+3]; gCovB[j3+1] = cov[i6+4]; gCovB[j3+2] = cov[i6+5];
+        gProv[j] = vc[i];
+      }
+
+      gl.viewport(0, 0, W, H);
+      gl.clearColor(0.04, 0.05, 0.07, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+      const viewRotColMajor = new Float32Array([
+        cam.r0[0], cam.r1[0], cam.r2[0],
+        cam.r0[1], cam.r1[1], cam.r2[1],
+        cam.r0[2], cam.r1[2], cam.r2[2]
+      ]);
+
+      const fy = (H * 0.5) / Math.tan((55 * Math.PI) / 360);
+      const fx = fy;
+
+      gl.useProgram(prog);
+      gl.uniformMatrix3fv(uLoc.viewRot, false, viewRotColMajor);
+      gl.uniform3fv(uLoc.viewTrans, cam.t);
+      gl.uniform2f(uLoc.focal, fx, fy);
+      gl.uniform2f(uLoc.viewport, W, H);
+      const modeInt = state.mode === 'tint' ? 0 : state.mode === 'mask' ? 1 : state.mode === 'wipe' ? 2 : 3;
+      gl.uniform1i(uLoc.mode, modeInt);
+      gl.uniform1f(uLoc.tint, state.tintStrength);
+      gl.uniform1f(uLoc.wipeX, state.wipeX);
+      gl.uniform1f(uLoc.dimObs, state.dimObserved ? 1.0 : 0.0);
+
+      const upload = (buf, arr, stride) => {
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, arr.subarray(0, visCount * stride), gl.DYNAMIC_DRAW);
+      };
+      upload(instBuffers.pos, gPos, 3);
+      upload(instBuffers.col, gCol, 3);
+      upload(instBuffers.opa, gOpa, 1);
+      upload(instBuffers.covA, gCovA, 3);
+      upload(instBuffers.covB, gCovB, 3);
+      upload(instBuffers.prov, gProv, 1);
+
+      gl.bindVertexArray(vao);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, visCount);
+
+      drawOverlay(cam, W, H, fx, fy, dpr);
+    }
+
+    function projectToScreen(cam, p, W, H, fx, fy) {
+      const t = transformPoint(cam, p[0], p[1], p[2]);
+      const z = -t[2];
+      if (z <= 0.15) return null;
+      return [
+        W * 0.5 + (fx * t[0]) / z,
+        H * 0.5 - (fy * t[1]) / z
+      ];
+    }
+
+    function drawOverlay(orbitCam, W, H, fx, fy, dpr) {
+      ctx2d.clearRect(0, 0, W, H);
+      if (!state.showFrustums) return;
+
+      state.cameras.forEach((c, idx) => {
+        const v = c.view;
+        const eye = v.eye;
+        const right = v.r0, up = v.r1, fwd = [-v.r2[0], -v.r2[1], -v.r2[2]];
+        const depth = 0.75;
+        const halfH = depth * Math.tan((c.fovDeg * Math.PI) / 360);
+        const halfW = halfH * c.aspect;
+        const center = v3.add(eye, v3.scale(fwd, depth));
+        const corners = [
+          v3.add(center, v3.add(v3.scale(right, -halfW), v3.scale(up,  halfH))),
+          v3.add(center, v3.add(v3.scale(right,  halfW), v3.scale(up,  halfH))),
+          v3.add(center, v3.add(v3.scale(right,  halfW), v3.scale(up, -halfH))),
+          v3.add(center, v3.add(v3.scale(right, -halfW), v3.scale(up, -halfH)))
+        ];
+
+        const pEye = projectToScreen(orbitCam, eye, W, H, fx, fy);
+        const pC = corners.map(pt => projectToScreen(orbitCam, pt, W, H, fx, fy));
+        if (!pEye && pC.every(p => !p)) return;
+
+        ctx2d.save();
+        ctx2d.strokeStyle = c.enabled ? '#06b6d4' : 'rgba(148,163,184,0.45)';
+        ctx2d.lineWidth = (c.enabled ? 2 : 1.2) * dpr;
+        if (!c.enabled) ctx2d.setLineDash([4 * dpr, 4 * dpr]);
+
+        ctx2d.beginPath();
+        for (let k = 0; k < 4; k++) {
+          if (pEye && pC[k]) {
+            ctx2d.moveTo(pEye[0], pEye[1]);
+            ctx2d.lineTo(pC[k][0], pC[k][1]);
+          }
+          const next = (k + 1) % 4;
+          if (pC[k] && pC[next]) {
+            ctx2d.moveTo(pC[k][0], pC[k][1]);
+            ctx2d.lineTo(pC[next][0], pC[next][1]);
+          }
+        }
+        ctx2d.stroke();
+
+        if (pEye) {
+          ctx2d.setLineDash([]);
+          ctx2d.fillStyle = c.enabled ? '#06b6d4' : '#94a3b8';
+          ctx2d.beginPath();
+          ctx2d.arc(pEye[0], pEye[1], 4.5 * dpr, 0, Math.PI * 2);
+          ctx2d.fill();
+
+          ctx2d.font = `${12 * dpr}px system-ui, -apple-system, sans-serif`;
+          ctx2d.fillStyle = c.enabled ? '#e4e4e7' : 'rgba(148,163,184,0.85)';
+          ctx2d.fillText(`Cam ${idx + 1}`, pEye[0] + 7 * dpr, pEye[1] + 4 * dpr);
+        }
+        ctx2d.restore();
+      });
+    }
+
+    function renderCameraList() {
+      const list = document.getElementById('cameraList');
+      list.innerHTML = '';
+      state.cameras.forEach((cam) => {
+        const row = document.createElement('div');
+        row.className = 'flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-zinc-800 bg-zinc-950 text-xs';
+        const left = document.createElement('label');
+        left.className = 'flex items-center gap-2 min-w-0 cursor-pointer flex-1';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = cam.enabled;
+        cb.className = 'accent-cyan-400';
+        cb.addEventListener('change', () => {
+          cam.enabled = cb.checked;
+          refreshProvenance();
+        });
+        const span = document.createElement('span');
+        span.className = 'truncate';
+        span.textContent = cam.name;
+        left.append(cb, span);
+
+        const jumpBtn = document.createElement('button');
+        jumpBtn.className = 'text-xs text-cyan-400 hover:underline shrink-0 cursor-pointer';
+        jumpBtn.textContent = 'View';
+        jumpBtn.addEventListener('click', () => {
+          const d = v3.sub(cam.view.eye, state.orbit.target);
+          const dist = Math.max(1.2, v3.len(d));
+          state.orbit.dist = dist;
+          state.orbit.yaw = Math.atan2(d[0], d[2]);
+          state.orbit.pitch = Math.asin(Math.max(-0.98, Math.min(0.98, d[1] / dist)));
+          requestDraw();
+        });
+
+        row.append(left, jumpBtn);
+        list.appendChild(row);
+      });
+    }
+
+    function updateModeButtons() {
+      document.querySelectorAll('.mode-btn').forEach(btn => {
+        const active = btn.dataset.mode === state.mode;
+        btn.className = active
+          ? 'mode-btn text-xs px-2.5 py-2 rounded-md border text-left font-medium cursor-pointer bg-cyan-500/15 border-cyan-500 text-zinc-100'
+          : 'mode-btn text-xs px-2.5 py-2 rounded-md border text-left font-medium cursor-pointer bg-zinc-950 border-zinc-800 text-zinc-400';
+      });
+      const wipeWrap = document.getElementById('wipeSliderWrap');
+      const wipeHandle = document.getElementById('wipeHandle');
+      if (state.mode === 'wipe') {
+        wipeWrap.classList.remove('hidden');
+        wipeHandle.classList.remove('hidden');
+        wipeHandle.style.left = (state.wipeX * 100) + '%';
+      } else {
+        wipeWrap.classList.add('hidden');
+        wipeHandle.classList.add('hidden');
+      }
+      requestDraw();
+    }
+
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.mode = btn.dataset.mode;
+        updateModeButtons();
+      });
+    });
+
+    document.getElementById('wipeSlider').addEventListener('input', (e) => {
+      state.wipeX = e.target.value / 100;
+      document.getElementById('wipeVal').textContent = e.target.value + '%';
+      document.getElementById('wipeHandle').style.left = e.target.value + '%';
+      requestDraw();
+    });
+
+    document.getElementById('tintSlider').addEventListener('input', (e) => {
+      state.tintStrength = e.target.value / 100;
+      document.getElementById('tintVal').textContent = e.target.value + '%';
+      requestDraw();
+    });
+
+    document.getElementById('biasSlider').addEventListener('input', (e) => {
+      state.bias = e.target.value / 100;
+      document.getElementById('biasVal').textContent = state.bias.toFixed(2) + 'm';
+      refreshProvenance();
+    });
+
+    document.getElementById('occlusionToggle').addEventListener('change', (e) => {
+      state.useOcclusion = e.target.checked;
+      refreshProvenance();
+    });
+
+    document.getElementById('frustumToggle').addEventListener('change', (e) => {
+      state.showFrustums = e.target.checked;
+      requestDraw();
+    });
+
+    document.getElementById('isolateGenToggle').addEventListener('change', (e) => {
+      state.dimObserved = e.target.checked;
+      requestDraw();
+    });
+
+    document.getElementById('sceneSelect').addEventListener('change', (e) => {
+      loadDemo(e.target.value);
+    });
+
+    document.getElementById('addCamBtn').addEventListener('click', () => {
+      const camView = getOrbitView();
+      const aspect = glCanvas.width && glCanvas.height ? glCanvas.width / glCanvas.height : 4 / 3;
+      state.cameras.push({
+        name: `Added View ${state.cameras.length + 1}`,
+        enabled: true,
+        fovDeg: 55,
+        aspect,
+        view: camView
+      });
+      refreshProvenance();
+    });
+
+    document.getElementById('resetCamsBtn').addEventListener('click', () => {
+      state.cameras = state.defaultCameras.map(c => ({ ...c, view: { ...c.view } }));
+      refreshProvenance();
+    });
+
+    let dragMode = null, lastX = 0, lastY = 0;
+    glCanvas.addEventListener('contextmenu', e => e.preventDefault());
+    glCanvas.addEventListener('pointerdown', (e) => {
+      glCanvas.setPointerCapture(e.pointerId);
+      dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
+      lastX = e.clientX; lastY = e.clientY;
+    });
+    glCanvas.addEventListener('pointermove', (e) => {
+      if (!dragMode) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX; lastY = e.clientY;
+      if (dragMode === 'orbit') {
+        state.orbit.yaw -= dx * 0.007;
+        state.orbit.pitch = Math.max(-1.45, Math.min(1.45, state.orbit.pitch + dy * 0.007));
+      } else {
+        const cam = getOrbitView();
+        const panScale = state.orbit.dist * 0.0018;
+        state.orbit.target = v3.add(
+          state.orbit.target,
+          v3.add(v3.scale(cam.r0, -dx * panScale), v3.scale(cam.r1, dy * panScale))
+        );
+      }
+      requestDraw();
+    });
+    glCanvas.addEventListener('pointerup', () => { dragMode = null; });
+    glCanvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      state.orbit.dist = Math.max(0.8, Math.min(40, state.orbit.dist * (1 + e.deltaY * 0.001)));
+      requestDraw();
+    }, { passive: false });
+
+    async function handleFiles(fileList) {
+      const files = Array.from(fileList);
+      const plyFile = files.find(f => f.name.toLowerCase().endsWith('.ply'));
+      const jsonFile = files.find(f => f.name.toLowerCase().endsWith('.json'));
+      if (plyFile) {
+        try {
+          const buf = await plyFile.arrayBuffer();
+          const parsed = parseGaussianPLY(buf);
+          state.splats = parsed.splats;
+          const [cx, cy, cz] = parsed.center;
+          const d = parsed.diag * 0.9;
+          state.orbit = { target: [cx, cy, cz], dist: d, yaw: 0.4, pitch: 0.25 };
+          if (!jsonFile) {
+            state.cameras = [
+              { name: 'Default View 1', enabled: true, fovDeg: 55, aspect: 4/3, view: lookAtView([cx, cy + d*0.1, cz + d*0.85], [cx, cy, cz]) }
+            ];
+            state.defaultCameras = state.cameras.map(c => ({ ...c, view: { ...c.view } }));
+          }
+          allocateGpuStaging(state.splats.count);
+        } catch (err) {
+          alert('Could not parse .ply file: ' + err.message);
+        }
+      }
+      if (jsonFile) {
+        try {
+          const txt = await jsonFile.text();
+          const cams = parseTransformsJSON(txt);
+          if (cams.length) {
+            state.cameras = cams;
+            state.defaultCameras = cams.map(c => ({ ...c, view: { ...c.view } }));
+          }
+        } catch (err) {
+          alert('Could not parse transforms.json: ' + err.message);
+        }
+      }
+      refreshProvenance();
+    }
+
+    document.getElementById('fileInput').addEventListener('change', (e) => {
+      if (e.target.files.length) handleFiles(e.target.files);
+    });
+
+    const wrap = document.getElementById('viewportWrap');
+    const dropOverlay = document.getElementById('dropOverlay');
+    wrap.addEventListener('dragover', (e) => { e.preventDefault(); dropOverlay.classList.remove('hidden'); });
+    wrap.addEventListener('dragleave', () => dropOverlay.classList.add('hidden'));
+    wrap.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropOverlay.classList.add('hidden');
+      if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
+    });
+
+    window.addEventListener('resize', requestDraw);
+
+    updateModeButtons();
+    loadDemo('courtyard');
+  </script>
+</body>
+</html>
