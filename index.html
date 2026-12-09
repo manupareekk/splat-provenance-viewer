@@ -429,7 +429,7 @@
     const SH_C0 = 0.28209479177387814;
     function sigmoid(x) { return 1 / (1 + Math.exp(-x)); }
 
-    function parseGaussianPLY(buffer) {
+    function parseGaussianPLY(buffer, flipYZ = true) {
       const bytes = new Uint8Array(buffer);
       let headerEnd = -1;
       for (let i = 0; i < Math.min(bytes.length, 65536); i++) {
@@ -468,7 +468,7 @@
         stride += p.size;
       }
 
-      const maxSplats = 150000;
+      const maxSplats = 500000;
       const step = vertexCount > maxSplats ? Math.ceil(vertexCount / maxSplats) : 1;
       const outCount = Math.ceil(vertexCount / step);
 
@@ -495,12 +495,15 @@
       let minX = Infinity, minY = Infinity, minZ = Infinity;
       let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
+      const ySign = flipYZ ? -1 : 1;
+      const zSign = flipYZ ? -1 : 1;
+
       let idx = 0;
       for (let i = 0; i < vertexCount; i += step) {
         const base = i * stride;
         const x = readVal(base, offsets.x);
-        const y = -readVal(base, offsets.y);
-        const z = -readVal(base, offsets.z);
+        const y = ySign * readVal(base, offsets.y);
+        const z = zSign * readVal(base, offsets.z);
         pos[idx*3] = x; pos[idx*3+1] = y; pos[idx*3+2] = z;
         if (x < minX) minX = x; if (x > maxX) maxX = x;
         if (y < minY) minY = y; if (y > maxY) maxY = y;
@@ -525,8 +528,8 @@
         const sz = hasScale ? Math.exp(readVal(base, offsets.scale_2)) : 0.03;
         const qw = hasRot ? readVal(base, offsets.rot_0) : 1;
         const qx = hasRot ? readVal(base, offsets.rot_1) : 0;
-        const qy = hasRot ? -readVal(base, offsets.rot_2) : 0;
-        const qz = hasRot ? -readVal(base, offsets.rot_3) : 0;
+        const qy = hasRot ? ySign * readVal(base, offsets.rot_2) : 0;
+        const qz = hasRot ? zSign * readVal(base, offsets.rot_3) : 0;
         const c = computeCov3D(sx, sy, sz, qw, qx, qy, qz);
         cov[idx*6] = c[0]; cov[idx*6+1] = c[1]; cov[idx*6+2] = c[2];
         cov[idx*6+3] = c[3]; cov[idx*6+4] = c[4]; cov[idx*6+5] = c[5];
@@ -546,22 +549,40 @@
     function parseTransformsJSON(jsonText) {
       const data = JSON.parse(jsonText);
       const frames = data.frames || [];
-      const flx = data.fl_x || 800;
-      const w = data.w || 800, h = data.h || 600;
-      const fovDeg = (2 * Math.atan(h / (2 * flx)) * 180) / Math.PI;
-      return frames.slice(0, 12).map((fr, idx) => {
+      const flipYZ = data.flip_yz !== undefined ? Boolean(data.flip_yz) : (data.y_up ? false : true);
+      const ySign = flipYZ ? -1 : 1;
+      const zSign = flipYZ ? -1 : 1;
+      const defaultW = data.w || 800;
+      const defaultH = data.h || 600;
+      const defaultFlY = data.fl_y || data.fl_x || 800;
+      const cameras = frames.map((fr, idx) => {
         const m = fr.transform_matrix;
-        const eye = [m[0][3], -m[1][3], -m[2][3]];
-        const forward = [-m[0][2], m[1][2], m[2][2]];
-        const target = v3.add(eye, forward);
+        const w = fr.w || defaultW;
+        const h = fr.h || defaultH;
+        const fly = fr.fl_y || fr.fl_x || defaultFlY;
+        const fovDeg = (2 * Math.atan(h / (2 * fly)) * 180) / Math.PI;
+        const eye = [m[0][3], ySign * m[1][3], zSign * m[2][3]];
+        const r0 = v3.norm([m[0][0], ySign * m[1][0], zSign * m[2][0]]);
+        const r1 = v3.norm([m[0][1], ySign * m[1][1], zSign * m[2][1]]);
+        const r2 = v3.norm([m[0][2], ySign * m[1][2], zSign * m[2][2]]);
+        const target = v3.sub(eye, r2);
         return {
-          name: `Frame ${idx + 1}`,
-          enabled: idx < 4,
-          fovDeg: Math.min(90, Math.max(30, fovDeg || 55)),
+          name: fr.name || `Frame ${idx + 1}`,
+          enabled: true,
+          fovDeg: Math.min(120, Math.max(15, fovDeg || 55)),
           aspect: w / h,
-          view: lookAtView(eye, target)
+          view: {
+            eye,
+            target,
+            r0,
+            r1,
+            r2,
+            t: [-v3.dot(r0, eye), -v3.dot(r1, eye), -v3.dot(r2, eye)]
+          }
         };
       });
+      cameras.flipYZ = flipYZ;
+      return cameras;
     }
 
     function computeProvenance(splats, cameras, useOcclusion, bias) {
@@ -571,7 +592,7 @@
       const sMax = splats.scaleMax;
 
       const viewCounts = new Uint8Array(N);
-      const zw = 160, zh = 120;
+      const zw = 320, zh = 240;
       const zbuf = new Float32Array(zw * zh);
       const projU = new Int16Array(N);
       const projV = new Int16Array(N);
@@ -1240,10 +1261,24 @@
       const files = Array.from(fileList);
       const plyFile = files.find(f => f.name.toLowerCase().endsWith('.ply'));
       const jsonFile = files.find(f => f.name.toLowerCase().endsWith('.json'));
+      let flipYZ = true;
+      if (jsonFile) {
+        try {
+          const txt = await jsonFile.text();
+          const cams = parseTransformsJSON(txt);
+          flipYZ = cams.flipYZ !== undefined ? cams.flipYZ : true;
+          if (cams.length) {
+            state.cameras = cams;
+            state.defaultCameras = cams.map(c => ({ ...c, view: { ...c.view } }));
+          }
+        } catch (err) {
+          alert('Could not parse transforms.json: ' + err.message);
+        }
+      }
       if (plyFile) {
         try {
           const buf = await plyFile.arrayBuffer();
-          const parsed = parseGaussianPLY(buf);
+          const parsed = parseGaussianPLY(buf, flipYZ);
           state.splats = parsed.splats;
           const [cx, cy, cz] = parsed.center;
           const d = parsed.diag * 0.9;
@@ -1257,18 +1292,6 @@
           allocateGpuStaging(state.splats.count);
         } catch (err) {
           alert('Could not parse .ply file: ' + err.message);
-        }
-      }
-      if (jsonFile) {
-        try {
-          const txt = await jsonFile.text();
-          const cams = parseTransformsJSON(txt);
-          if (cams.length) {
-            state.cameras = cams;
-            state.defaultCameras = cams.map(c => ({ ...c, view: { ...c.view } }));
-          }
-        } catch (err) {
-          alert('Could not parse transforms.json: ' + err.message);
         }
       }
       refreshProvenance();
