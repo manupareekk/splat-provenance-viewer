@@ -2,6 +2,10 @@
 
 An interactive WebGL2 3D Gaussian Splatting viewer that highlights which parts of a 3D splat were **observed** by input cameras vs. **generated** (extrapolated or occluded), inspired by World Labs' *Atlas: Autoregressive View Synthesis from Reconstruction to Generation* (`arXiv:2612.12474`).
 
+![Splat provenance demo on a 32-camera World Labs Atlas scan](demo/splat-provenance.gif)
+
+[Full 720p MP4 demo](demo/splat-provenance.mp4)
+
 ## How It Works
 
 Standard `.ply` / `.spz` Gaussian splat files only store geometry and appearance (`xyz`, covariance, opacity, spherical harmonics), not per-splat provenance. Given a 3D Gaussian splat and a set of input camera poses, this viewer computes per-splat provenance geometrically:
